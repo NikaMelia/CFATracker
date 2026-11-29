@@ -147,9 +147,11 @@ select.status.cs-2 { background: var(--good-soft); color: var(--good); }
 .focus-card { --m: var(--accent); --m-soft: var(--accent-soft); background: var(--m-soft); border: 1px solid var(--line); border-radius: 16px; padding: 22px 16px 18px; text-align: center; margin-bottom: 16px; transition: background .3s; }
 .focus-card.mode-short { --m: #12937c; --m-soft: #dff5ef; }
 .focus-card.mode-long { --m: #7246d6; --m-soft: #efe7fd; }
+.focus-card.mode-free { --m: #c2570c; --m-soft: #fdeede; }
 @media (prefers-color-scheme: dark) {
   .focus-card.mode-short { --m: #3fd0b2; --m-soft: #17332d; }
   .focus-card.mode-long { --m: #b69cff; --m-soft: #2e2545; }
+  .focus-card.mode-free { --m: #f0975a; --m-soft: #3a2817; }
 }
 .mode-tabs { display: inline-flex; gap: 4px; background: var(--card); border-radius: 999px; padding: 4px; border: 1px solid var(--line); flex-wrap: wrap; justify-content: center; }
 .mode-tabs button { border: 0; background: none; border-radius: 999px; padding: 6px 14px; cursor: pointer; color: var(--muted); font-weight: 600; }

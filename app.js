@@ -412,7 +412,7 @@
   // the running timer itself is per-device (localStorage) and based on wall-clock end time, so it
   // stays correct in background tabs and across reloads.
   const FOCUS_DEFAULTS = { focus: 25, short: 5, long: 15, longEvery: 4, autoBreaks: false, autoFocus: false, sound: "bell", volume: 60, notify: true, goalMinutes: 120 };
-  const MODES = { focus: "Focus", short: "Short break", long: "Long break" };
+  const MODES = { focus: "Focus", short: "Short break", long: "Long break", free: "Free clock" };
   const TIMER_KEY = "cfa-focus-timer";
   const SOUNDS = { bell: "Bell", chime: "Soft chime", digital: "Digital beep", none: "None" };
   function fset() {
@@ -425,6 +425,14 @@
   const durMs = (mode) => Math.max(1, +fset()[mode] || FOCUS_DEFAULTS[mode]) * 60000;
   const remainingMs = () => (timer.running ? timer.endsAt - Date.now() : timer.remaining ?? durMs(timer.mode));
   const fmtClock = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); };
+  // Free clock: an open-ended stopwatch (counts up, no target). startedAt while running, elapsed while paused.
+  const isFree = () => timer.mode === "free";
+  const elapsedMs = () => (isFree() && timer.running ? Date.now() - timer.startedAt : timer.elapsed || 0);
+  const fmtUp = (ms) => {
+    const s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600), p = (n) => String(n).padStart(2, "0");
+    return (h ? h + ":" : "") + p(Math.floor((s % 3600) / 60)) + ":" + p(s % 60);
+  };
+  const clockText = () => (isFree() ? fmtUp(elapsedMs()) : fmtClock(remainingMs()));
   const localISO = (t) => { const d = new Date(t); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
 
   let audioCtx = null;
@@ -451,11 +459,11 @@
     try { new Notification(title, { body, tag: "cfa-focus" }); } catch (e) { /* some mobile browsers only allow SW notifications */ }
   }
 
-  function logFocus(ms, endTime) {
+  function logFocus(ms, endTime, note) {
     const minutes = Math.round(ms / 60000);
     if (minutes < 1 || !state) return 0;
     state.hours.push({ id: uid("h"), date: localISO(endTime), hours: Math.round((minutes / 60) * 1000) / 1000,
-      topicId: timer.topicId || "", readingId: timer.readingId || "", note: "Focus session", source: "focus" });
+      topicId: timer.topicId || "", readingId: timer.readingId || "", note: note || "Focus session", source: "focus" });
     save();
     return minutes;
   }
@@ -497,12 +505,27 @@
       unlockAudio();
       if (fset().notify && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
       if (timer.running) return;
+      if (isFree()) { timer.startedAt = Date.now() - (timer.elapsed || 0); timer.running = true; persistTimer(); afterTimerChange(); return; }
       timer.endsAt = Date.now() + remainingMs(); timer.running = true; timer.remaining = null; persistTimer(); afterTimerChange();
     },
-    pause() { if (!timer.running) return; timer.remaining = timer.endsAt - Date.now(); timer.running = false; timer.endsAt = null; persistTimer(); afterTimerChange(); },
-    reset() { timer.running = false; timer.endsAt = null; timer.remaining = null; persistTimer(); afterTimerChange(); },
+    pause() {
+      if (!timer.running) return;
+      if (isFree()) { timer.elapsed = elapsedMs(); timer.running = false; timer.startedAt = null; persistTimer(); afterTimerChange(); return; }
+      timer.remaining = timer.endsAt - Date.now(); timer.running = false; timer.endsAt = null; persistTimer(); afterTimerChange();
+    },
+    reset() {
+      if (isFree()) {
+        if (elapsedMs() >= 60000 && !confirm("Discard this session without logging it?")) return;
+        timer.running = false; timer.startedAt = null; timer.elapsed = 0; persistTimer(); afterTimerChange(); return;
+      }
+      timer.running = false; timer.endsAt = null; timer.remaining = null; persistTimer(); afterTimerChange();
+    },
     skip() {
-      if (timer.mode === "focus") {
+      if (isFree()) {
+        const mins = logFocus(elapsedMs(), Date.now(), "Free session");
+        toast(mins ? `Session done — ${mins} min logged` : "Less than a minute — nothing logged");
+        timer.running = false; timer.startedAt = null; timer.elapsed = 0; persistTimer();
+      } else if (timer.mode === "focus") {
         const done = durMs("focus") - remainingMs();
         const mins = logFocus(done, Date.now());
         if (mins) toast(`Logged ${mins} min`);
@@ -511,7 +534,9 @@
       afterTimerChange();
     },
     mode(b) {
-      if (timer.running && !confirm("Stop the current timer?")) return;
+      if (b.dataset.mode === timer.mode) return;
+      if (timer.running && !confirm(isFree() ? "Pause the free clock? Its time is kept until you finish or reset it." : "Stop the current timer?")) return;
+      if (isFree() && timer.running) { timer.elapsed = elapsedMs(); timer.startedAt = null; }
       timer.running = false; goTo(b.dataset.mode, false); afterTimerChange();
     },
     testSound() { unlockAudio(); const f = fset(); playSound(f.sound === "none" ? "bell" : f.sound, f.volume); },
@@ -519,16 +544,16 @@
   };
 
   function tickDisplay() {
-    const ms = remainingMs(), clock = fmtClock(ms);
+    const ms = remainingMs(), clock = clockText();
     const el = $("#focus-time"); if (el) el.textContent = clock;
-    const bar = $("#focus-bar"); if (bar) bar.style.width = Math.min(100, (1 - ms / durMs(timer.mode)) * 100) + "%";
+    const bar = $("#focus-bar"); if (bar && !isFree()) bar.style.width = Math.min(100, (1 - ms / durMs(timer.mode)) * 100) + "%";
     const tab = $('#tabs [data-route="focus"]');
     if (tab) tab.textContent = timer.running ? `Focus · ${clock}` : "Focus";
     document.title = timer.running ? `${clock} · ${MODES[timer.mode]} — CFA Tracker` : "CFA Study Tracker";
   }
   setInterval(() => {
     if (!state) return;
-    if (timer.running && remainingMs() <= 0) completeTimer(); else tickDisplay();
+    if (timer.running && !isFree() && remainingMs() <= 0) completeTimer(); else tickDisplay();
   }, 500);
 
   function streakInfo() {
@@ -541,7 +566,7 @@
   }
 
   function renderFocus() {
-    const f = fset(), today = todayISO(), ms = remainingMs();
+    const f = fset(), today = todayISO(), ms = remainingMs(), free = isFree();
     const todays = state.hours.filter((h) => h.date === today);
     const sessions = todays.filter((h) => h.source === "focus");
     const minutesToday = Math.round(todays.reduce((s, h) => s + (+h.hours || 0) * 60, 0));
@@ -550,7 +575,7 @@
     const topic = state.topics.find((t) => t.id === timer.topicId);
     const topicOpts = `<option value="">— General study —</option>` + state.topics.map((t) => `<option value="${t.id}" ${t.id === timer.topicId ? "selected" : ""}>${esc(t.name)}</option>`).join("");
     const readingOpts = `<option value="">— Any reading —</option>` + (topic ? topic.readings.map((r) => `<option value="${r.id}" ${r.id === timer.readingId ? "selected" : ""}>${esc(r.name)}</option>`).join("") : "");
-    const label = { focus: "Time to focus!", short: "Short break — stretch, drink water.", long: "Long break — step away for a bit." }[timer.mode];
+    const label = { focus: "Time to focus!", short: "Short break — stretch, drink water.", long: "Long break — step away for a bit.", free: "No set time — study as long as you like, then finish to log it." }[timer.mode];
     const dots = Array.from({ length: every }, (_, i) => `<span class="dot ${i < inCycle ? "on" : ""}"></span>`).join("");
     const sessRows = sessions.slice().reverse().map((h) => `<tr><td>${esc(topicName(h.topicId))}${h.readingId ? `<div class="small muted">${esc(readingName(h.topicId, h.readingId))}</div>` : ""}</td>
       <td class="num">${Math.round(h.hours * 60)} min</td></tr>`).join("") || `<tr><td class="muted">No focus sessions yet today.</td></tr>`;
@@ -560,21 +585,21 @@
     return `<div class="focus-wrap">
       <div class="focus-card mode-${timer.mode}">
         <div class="mode-tabs">${Object.entries(MODES).map(([k, v]) => `<button class="${k === timer.mode ? "active" : ""}" data-faction="mode" data-mode="${k}">${v}</button>`).join("")}</div>
-        <div id="focus-time" class="focus-time">${fmtClock(ms)}</div>
-        <div class="focus-progress"><div id="focus-bar" style="width:${Math.min(100, (1 - ms / durMs(timer.mode)) * 100)}%"></div></div>
+        <div id="focus-time" class="focus-time">${clockText()}</div>
+        ${free ? "" : `<div class="focus-progress"><div id="focus-bar" style="width:${Math.min(100, (1 - ms / durMs(timer.mode)) * 100)}%"></div></div>`}
         <div class="focus-controls">
-          ${timer.running ? `<button class="big-btn" data-faction="pause">Pause</button>` : `<button class="big-btn" data-faction="start">${ms < durMs(timer.mode) ? "Resume" : "Start"}</button>`}
-          <button class="ctl" data-faction="reset" title="Restart this timer">Reset</button>
-          <button class="ctl" data-faction="skip" title="${timer.mode === "focus" ? "End now and log the minutes done so far" : "Skip the break"}">${timer.mode === "focus" ? "Finish early" : "Skip"}</button>
+          ${timer.running ? `<button class="big-btn" data-faction="pause">Pause</button>` : `<button class="big-btn" data-faction="start">${(free ? elapsedMs() > 0 : ms < durMs(timer.mode)) ? "Resume" : "Start"}</button>`}
+          <button class="ctl" data-faction="reset" title="${free ? "Discard this session without logging it" : "Restart this timer"}">Reset</button>
+          <button class="ctl" data-faction="skip" title="${free ? "Stop and log the time studied" : timer.mode === "focus" ? "End now and log the minutes done so far" : "Skip the break"}">${free ? "Finish & log" : timer.mode === "focus" ? "Finish early" : "Skip"}</button>
         </div>
         <div class="focus-label">${label}</div>
-        <div class="cycle" title="Focus sessions until the long break">${dots}<button class="link-btn small" data-faction="resetCycle">reset</button></div>
+        ${free ? "" : `<div class="cycle" title="Focus sessions until the long break">${dots}<button class="link-btn small" data-faction="resetCycle">reset</button></div>`}
       </div>
 
       <div class="card"><h3>Studying</h3><div class="form-grid">
         <label>Topic<select data-focus-pick="topicId">${topicOpts}</select></label>
         <label>Reading (optional)<select data-focus-pick="readingId" ${topic ? "" : "disabled"}>${readingOpts}</select></label>
-      </div><p class="small muted" style="margin:10px 0 0">Every finished focus session is added to <a href="#hours">Study hours</a> for this topic.</p></div>
+      </div><p class="small muted" style="margin:10px 0 0">Every finished focus or free-clock session is added to <a href="#hours">Study hours</a> for this topic.</p></div>
 
       <div class="kpis">
         <div class="kpi"><div class="label">Today</div><div class="value">${minutesToday} min</div><div class="sub">${goal ? `Goal ${goal} min` : "No daily goal"}</div>
