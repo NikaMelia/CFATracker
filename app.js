@@ -459,11 +459,42 @@
     try { new Notification(title, { body, tag: "cfa-focus" }); } catch (e) { /* some mobile browsers only allow SW notifications */ }
   }
 
+  // Running intervals [start, end] of the current session (pauses excluded), kept so a session that
+  // crosses midnight can be logged to each day it actually covered. The free clock has its own list
+  // because its paused time survives switching to the countdown modes.
+  const segKey = () => (isFree() ? "fsegs" : "segs");
+  const segOpen = (t) => { (timer[segKey()] = timer[segKey()] || []).push([t, null]); };
+  const segClose = (t) => { const l = timer[segKey()], x = l && l[l.length - 1]; if (x && x[1] == null) x[1] = Math.max(x[0], t); };
+  const segClear = () => { timer[segKey()] = []; };
+  function splitByDay(segs) {
+    const perDay = {};
+    segs.forEach(([from, to]) => {
+      let t = from;
+      while (t < to) {
+        const d = new Date(t), next = Math.min(to, new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime());
+        const k = localISO(t); perDay[k] = (perDay[k] || 0) + (next - t); t = next;
+      }
+    });
+    return perDay;
+  }
   function logFocus(ms, endTime, note) {
+    segClose(endTime);
+    let segs = (timer[segKey()] || []).filter((x) => x[1] != null);
+    segClear();
     const minutes = Math.round(ms / 60000);
     if (minutes < 1 || !state) return 0;
-    state.hours.push({ id: uid("h"), date: localISO(endTime), hours: Math.round((minutes / 60) * 1000) / 1000,
-      topicId: timer.topicId || "", readingId: timer.readingId || "", note: note || "Focus session", source: "focus" });
+    // No usable interval record (e.g. timer started before this feature): assume one unbroken stretch.
+    if (Math.abs(segs.reduce((a, x) => a + x[1] - x[0], 0) - ms) > 5000) segs = [[endTime - ms, endTime]];
+    const perDay = splitByDay(segs), days = Object.keys(perDay).sort();
+    const mins = days.map((d) => Math.round(perDay[d] / 60000));
+    // Keep the per-day minutes adding up to the session total; rounding drift goes to the longest day.
+    const big = mins.indexOf(Math.max(...mins));
+    mins[big] += minutes - mins.reduce((a, m) => a + m, 0);
+    days.forEach((date, i) => {
+      if (mins[i] < 1) return;
+      state.hours.push({ id: uid("h"), date, hours: Math.round((mins[i] / 60) * 1000) / 1000,
+        topicId: timer.topicId || "", readingId: timer.readingId || "", note: note || "Focus session", source: "focus" });
+    });
     save();
     return minutes;
   }
@@ -476,6 +507,7 @@
     timer.mode = mode; timer.remaining = null;
     timer.running = !!autoStart;
     timer.endsAt = autoStart ? (from || Date.now()) + durMs(mode) : null;
+    timer.segs = autoStart ? [[from || Date.now(), null]] : [];
     persistTimer();
   }
   function completeTimer() {
@@ -505,20 +537,22 @@
       unlockAudio();
       if (fset().notify && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
       if (timer.running) return;
+      segOpen(Date.now());
       if (isFree()) { timer.startedAt = Date.now() - (timer.elapsed || 0); timer.running = true; persistTimer(); afterTimerChange(); return; }
       timer.endsAt = Date.now() + remainingMs(); timer.running = true; timer.remaining = null; persistTimer(); afterTimerChange();
     },
     pause() {
       if (!timer.running) return;
+      segClose(Date.now());
       if (isFree()) { timer.elapsed = elapsedMs(); timer.running = false; timer.startedAt = null; persistTimer(); afterTimerChange(); return; }
       timer.remaining = timer.endsAt - Date.now(); timer.running = false; timer.endsAt = null; persistTimer(); afterTimerChange();
     },
     reset() {
       if (isFree()) {
         if (elapsedMs() >= 60000 && !confirm("Discard this session without logging it?")) return;
-        timer.running = false; timer.startedAt = null; timer.elapsed = 0; persistTimer(); afterTimerChange(); return;
+        segClear(); timer.running = false; timer.startedAt = null; timer.elapsed = 0; persistTimer(); afterTimerChange(); return;
       }
-      timer.running = false; timer.endsAt = null; timer.remaining = null; persistTimer(); afterTimerChange();
+      segClear(); timer.running = false; timer.endsAt = null; timer.remaining = null; persistTimer(); afterTimerChange();
     },
     skip() {
       if (isFree()) {
@@ -536,7 +570,7 @@
     mode(b) {
       if (b.dataset.mode === timer.mode) return;
       if (timer.running && !confirm(isFree() ? "Pause the free clock? Its time is kept until you finish or reset it." : "Stop the current timer?")) return;
-      if (isFree() && timer.running) { timer.elapsed = elapsedMs(); timer.startedAt = null; }
+      if (isFree() && timer.running) { segClose(Date.now()); timer.elapsed = elapsedMs(); timer.startedAt = null; }
       timer.running = false; goTo(b.dataset.mode, false); afterTimerChange();
     },
     testSound() { unlockAudio(); const f = fset(); playSound(f.sound === "none" ? "bell" : f.sound, f.volume); },
